@@ -1,0 +1,980 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>별 클릭 게임 PRO ⭐ (HP·레벨20·8패턴)</title>
+  <style>
+    html, body { height: 100%; margin: 0; }
+    body{
+      display:grid; place-items:center;
+      background: radial-gradient(circle at 25% 15%, #ffffff 0%, #f6f7ff 42%, #efeff7 100%);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+      user-select:none; -webkit-tap-highlight-color: transparent;
+    }
+    .wrap{ width:min(1020px, 94vw); }
+    .hud{
+      display:flex; justify-content:space-between; align-items:baseline; gap:10px;
+      margin:0 0 10px; flex-wrap:wrap;
+    }
+    .title{
+      font-weight:900; letter-spacing:-0.02em;
+      font-size:clamp(18px,2.2vw,22px);
+      display:flex; gap:8px; align-items:center;
+    }
+    .pill{ font-size:13px; padding:6px 10px; border-radius:999px; background:rgba(0,0,0,0.06); }
+    canvas{
+      width:100%; height:auto; display:block;
+      border-radius:18px;
+      box-shadow:0 18px 40px rgba(0,0,0,0.12);
+      background: linear-gradient(#ffffff, #fbfbff);
+    }
+    .help{
+      margin-top:10px; font-size:13px; color:rgba(0,0,0,0.65);
+      display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;
+      line-height: 1.35;
+    }
+    kbd{
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      background: rgba(0,0,0,0.08);
+      padding: 2px 6px; border-radius: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div class="title">⭐ 별 클릭 게임 PRO <span class="pill" id="status">READY</span></div>
+      <div class="pill" id="hudRight">SCORE 0 · BEST 0 · HP 100 · Lv.1/20 · base · NEXT 250 · TIME 120.0</div>
+      <div class="pill" id="rankLine">RANK: (empty)</div>
+    </div>
+
+    <canvas id="game" width="980" height="580"></canvas>
+
+    <div class="help">
+      <div>
+        조작: 클릭/터치 · <kbd>R</kbd> 재시작<br/>
+        🎯 중앙=헤드샷 보너스 · 🔥 10연속=3초 폭죽 타임<br/>
+        🧡 <b>죽음=HP 0</b> (미스/함정으로 HP↓) · ⏳ TIME은 0이 되면 <b>오버타임 HP 감쇠</b>가 시작
+      </div>
+      <div>레벨: 최대 20 · 패턴: 8개 루프(스테이지 느낌!)</div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const statusEl = document.getElementById("status");
+  const hudRight = document.getElementById("hudRight");
+  const rankLine = document.getElementById("rankLine");
+
+  const W = canvas.width, H = canvas.height;
+
+  // ---------- Core Config ----------
+  const MAX_LEVEL = 20;
+
+  // "시간 제한"은 죽음이 아닌 압박(오버타임)으로만 사용
+  const STAGE_TIME = 120.0;       // 표시/압박용 타이머
+  const OVERTIME_DPS = 6.0;       // 타임 0 이후 초당 HP 감소
+
+  // HP system
+  const HP_MAX = 100;
+  const HP_REGEN_ON_LEVELUP = 8;  // 레벨업 선물(회복)
+  const HP_MISS_PENALTY = 6;      // 별 아닌 곳 클릭
+  const HP_EXPIRE_PENALTY = 2;    // 별이 사라짐(수명 만료) 당 (압박)
+  const HP_BLACK_PENALTY = 14;    // 블랙 별 맞힘(큰 페널티)
+  const HP_BLACK_EXTRA_ON_HEAD = 0; // (원하면 헤드샷 블랙 추가패널티 등)
+
+  // Spawn/Life base
+  const START_SPAWN = 0.55;
+  const MIN_SPAWN = 0.18;
+  const BASE_STAR_LIFE = 1.15;
+  const MIN_STAR_LIFE = 0.45;
+
+  // Combo
+  const COMBO_WINDOW = 0.85;
+  const COMBO_CAP = 9;
+
+  // Gold rewards (HP based)
+  const GOLD_SCORE_BONUS = 8;      // base score boost
+  const GOLD_HP_HEAL = 6;          // gold star heals HP
+
+  // 🎯 Headshot
+  const HEADSHOT_RATIO = 0.33;
+  const HEADSHOT_BONUS_BASE = 6;
+  const HEADSHOT_BONUS_PER_COMBO = 1.2;
+
+  // 🧨 Frenzy (10-streak)
+  const STREAK_FOR_FRENZY = 10;
+  const FRENZY_DURATION = 3.0;
+  const FRENZY_SPAWN_MULT = 0.55;
+  const FRENZY_POINT_MULT = 1.8;
+  const FRENZY_LIFE_MULT = 0.85;
+
+  // 🏆 Ranking storage
+  const LS_KEY = "star_clicker_hp_level20_scores_v1";
+  const RANK_KEEP = 5;
+
+  // ✅ Leveling (Hybrid rule)
+  // "최소 30초 경과 + 목표 점수 달성"
+  const LEVEL_TIME_GATE = 30.0;
+  const LEVELUP_BONUS_SCORE = 40; // 레벨업 선물(점수 보너스, 작은 쾌감)
+
+  function levelParams(lv){
+    const L = Math.max(1, lv);
+    return {
+      spawnMul: Math.max(0.62, 1.0 - (L-1)*0.07),
+      lifeMul:  Math.max(0.68, 1.0 - (L-1)*0.06),
+      sizeMul:  Math.max(0.74, 1.0 - (L-1)*0.035),
+      moveMul:  1.0 + (L-1)*0.07,
+      pBlackAdd: Math.min(0.10, (L-1)*0.012),
+      pGoldAdd:  Math.min(0.05, (L-1)*0.006),
+    };
+  }
+
+  function nextTargetScore(prevTarget, newLevel){
+    return Math.floor(prevTarget * 1.35 + 120 + (newLevel-2)*30);
+  }
+
+  // ---------- Pattern system (8-loop) ----------
+  const PATTERNS = ["base","move","wave","double","center","sniper","storm","boss"];
+  function patternForLevel(lv){
+    const idx = (lv - 1) % PATTERNS.length;
+    return PATTERNS[idx];
+  }
+
+  // ---------- State ----------
+  let running = false;
+  let gameOver = false;
+
+  let timeLeft = STAGE_TIME;
+  let elapsed = 0;
+
+  let hp = HP_MAX;
+  let score = 0;
+
+  // best + ranking
+  let best = 0;
+  let ranking = [];
+
+  // combo/streak
+  let comboMult = 1;
+  let comboTimer = 0;
+  let streak = 0;
+
+  // difficulty
+  let t = 0;
+  let spawnEvery = START_SPAWN;
+  let starLife = BASE_STAR_LIFE;
+  let spawnTimer = 0;
+
+  // Frenzy
+  let frenzy = 0;
+  let frenzyBanner = 0;
+
+  // Leveling
+  let level = 1;
+  let nextLevelScoreTarget = 250;
+  let levelUpFx = 0;
+
+  // patterns
+  let pattern = "base";
+  let wavePhase = 0;
+  let stormPulse = 0;
+
+  // stars / texts / particles
+  let stars = [];
+  let popText = [];
+  let fireworks = [];
+
+  // background dust
+  const dust = Array.from({length: 86}, () => ({
+    x: Math.random()*W,
+    y: Math.random()*H,
+    r: 0.6 + Math.random()*1.8,
+    a: 0.10 + Math.random()*0.25,
+    vx: -10 - Math.random()*25
+  }));
+
+  // ---------- Utilities ----------
+  function clamp(v, a, b){ return Math.max(a, Math.min(b, v)); }
+  function rand(min, max){ return Math.random()*(max-min)+min; }
+  function fmt(n){ return Math.floor(n); }
+
+  function loadScores(){
+    try{
+      const raw = localStorage.getItem(LS_KEY);
+      ranking = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(ranking)) ranking = [];
+    } catch { ranking = []; }
+    best = ranking.length ? Math.max(...ranking) : 0;
+  }
+  function saveScore(s){
+    ranking.push(s);
+    ranking.sort((a,b)=>b-a);
+    ranking = ranking.slice(0, RANK_KEEP);
+    best = ranking.length ? Math.max(...ranking) : best;
+    try { localStorage.setItem(LS_KEY, JSON.stringify(ranking)); } catch {}
+  }
+  function renderRankLine(){
+    if (!ranking.length) { rankLine.textContent = "RANK: (empty)"; return; }
+    rankLine.textContent = "RANK: " + ranking.map((v,i)=>`${i+1})${v}`).join("  ");
+  }
+
+  function updateHud(){
+    const gateNeed = LEVEL_TIME_GATE * (level); // next level gate time
+    const gateOk = elapsed >= gateNeed;
+    const gateTxt = gateOk ? "OK" : `${Math.max(0, gateNeed - elapsed).toFixed(0)}s`;
+
+    hudRight.textContent =
+      `SCORE ${fmt(score)} · BEST ${best} · HP ${hp}/${HP_MAX} · Lv.${level}/${MAX_LEVEL} · ${pattern} · NEXT ${nextLevelScoreTarget} · GATE ${gateTxt} · TIME ${timeLeft.toFixed(1)}`;
+  }
+
+  function addPop(x, y, text, kind){
+    popText.push({ x, y, text, vy: -46, a: 1, t: 0, kind });
+  }
+
+  function damage(amount, whyText, x, y){
+    if (amount <= 0) return;
+    hp = clamp(hp - amount, 0, HP_MAX);
+    if (whyText) addPop(x ?? W*0.5, y ?? 90, `-${amount}HP ${whyText}`, "bad");
+    if (hp <= 0) end("HP 0");
+  }
+  function heal(amount, whyText, x, y){
+    if (amount <= 0) return;
+    const before = hp;
+    hp = clamp(hp + amount, 0, HP_MAX);
+    const gained = hp - before;
+    if (gained > 0 && whyText) addPop(x ?? W*0.5, y ?? 90, `+${gained}HP ${whyText}`, "heal");
+  }
+
+  // ---------- Shapes ----------
+  function starPath(cx, cy, spikes, outerR, innerR, rot=0){
+    let angle = -Math.PI/2 + rot;
+    const step = Math.PI / spikes;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(angle)*outerR, cy + Math.sin(angle)*outerR);
+    for(let i=0;i<spikes;i++){
+      angle += step;
+      ctx.lineTo(cx + Math.cos(angle)*innerR, cy + Math.sin(angle)*innerR);
+      angle += step;
+      ctx.lineTo(cx + Math.cos(angle)*outerR, cy + Math.sin(angle)*outerR);
+    }
+    ctx.closePath();
+  }
+  function roundedRect(x, y, w, h, r){
+    const rr = Math.min(r, w/2, h/2);
+    ctx.beginPath();
+    ctx.moveTo(x+rr, y);
+    ctx.arcTo(x+w, y, x+w, y+h, rr);
+    ctx.arcTo(x+w, y+h, x, y+h, rr);
+    ctx.arcTo(x, y+h, x, y, rr);
+    ctx.arcTo(x, y, x+w, y, rr);
+    ctx.closePath();
+  }
+
+  // ---------- Fireworks ----------
+  function boom(x, y, intensity=1){
+    const n = Math.floor(36 * intensity);
+    for (let i=0;i<n;i++){
+      const a = rand(0, Math.PI*2);
+      const sp = rand(140, 360) * (0.75 + intensity*0.35);
+      fireworks.push({
+        x, y,
+        vx: Math.cos(a)*sp,
+        vy: Math.sin(a)*sp,
+        life: rand(0.55, 0.95),
+        t: 0,
+        r: rand(1.2, 2.8)
+      });
+    }
+  }
+
+  // ---------- Leveling ----------
+  function tryLevelUp(){
+    if (level >= MAX_LEVEL) return;
+
+    const gateNeed = LEVEL_TIME_GATE * (level);
+    if (elapsed < gateNeed) return;
+    if (fmt(score) < nextLevelScoreTarget) return;
+
+    level++;
+    pattern = patternForLevel(level);
+    levelUpFx = 0.9;
+
+    // rewards
+    score += LEVELUP_BONUS_SCORE;
+    heal(HP_REGEN_ON_LEVELUP, "LEVEL", W*0.5, H*0.18);
+
+    boom(W*0.5, H*0.25, 1.6);
+    addPop(W*0.5, H*0.22, `LEVEL UP!  Lv.${level}  (${pattern})`, "level");
+
+    nextLevelScoreTarget = nextTargetScore(nextLevelScoreTarget, level);
+    updateHud();
+  }
+
+  // ---------- Spawn helpers ----------
+  function pickType(P){
+    let pGold  = 0.12 + P.pGoldAdd;
+    let pBlack = 0.08 + P.pBlackAdd;
+    pGold = clamp(pGold, 0.10, 0.20);
+    pBlack = clamp(pBlack, 0.06, 0.22);
+
+    const r = Math.random();
+    if (r < pBlack) return "black";
+    if (r < pBlack + pGold) return "gold";
+    return "normal";
+  }
+
+  function spawnStar(opts = {}){
+    const P = levelParams(level);
+
+    // pattern affects motion/placement
+    const mode = opts.mode ?? pattern;
+
+    // type
+    let type = opts.forceType ?? pickType(P);
+    if (opts.goldBias && Math.random() < opts.goldBias) type = "gold";
+
+    // size
+    const base = 34;
+    let sizeMul = P.sizeMul * (mode === "sniper" ? 0.86 : 1.0);
+    const size = clamp(rand(base-6, base+10) * sizeMul * (opts.sizeBoost ?? 1.0), 14, 56);
+
+    // position
+    const margin = 42;
+    let x = opts.forceX ?? rand(margin, W - margin);
+    let y = opts.forceY ?? rand(120, H - margin);
+
+    if (mode === "center"){
+      x = opts.forceX ?? rand(W*0.35, W*0.65);
+      y = opts.forceY ?? rand(H*0.30, H*0.72);
+    }
+
+    // direction
+    let dir = rand(0, Math.PI*2);
+    if (mode === "wave"){
+      // 거의 오른쪽으로 흐르는 웨이브
+      dir = rand(-0.35, 0.35);
+    }
+
+    // speed
+    const baseSpeed = (type === "black" ? 135 : 98);
+    let speed = baseSpeed * P.moveMul;
+    if (mode === "move") speed *= 1.12;
+    if (mode === "wave") speed *= 1.10;
+    if (frenzy > 0) speed *= 1.10;
+
+    // life
+    let lifeMul = P.lifeMul * (frenzy>0 ? FRENZY_LIFE_MULT : 1.0) * (type === "black" ? 0.92 : 1.0);
+    if (mode === "sniper") lifeMul *= 0.92;
+    const life = starLife * lifeMul;
+
+    stars.push({
+      x, y,
+      vx: Math.cos(dir)*speed,
+      vy: Math.sin(dir)*speed,
+      r: size,
+      type,
+      life,
+      maxLife: life,
+      rot: rand(0, Math.PI*2),
+      rotV: rand(-2.2, 2.2),
+      wobble: (mode === "wave" ? rand(1.4, 2.2) : 0),
+      wobPhase: rand(0, Math.PI*2),
+    });
+  }
+
+  function spawnBossPack(){
+    const cx = rand(W*0.35, W*0.65);
+    const cy = rand(H*0.30, H*0.52);
+
+    // big core
+    spawnStar({ forceX: cx, forceY: cy, sizeBoost: 1.55, goldBias: 0.12 });
+
+    // three satellites
+    for (let i=0;i<3;i++){
+      const a = i*(Math.PI*2/3) + rand(-0.25, 0.25);
+      spawnStar({
+        forceX: cx + Math.cos(a)*82,
+        forceY: cy + Math.sin(a)*64,
+        sizeBoost: 0.76
+      });
+    }
+  }
+
+  function spawnByPattern(){
+    const mode = pattern;
+
+    if (mode === "double"){
+      spawnStar({ mode });
+      if (Math.random() < 0.55) spawnStar({ mode });
+      return;
+    }
+
+    if (mode === "boss"){
+      // boss pack occasionally, otherwise normal spawns
+      if (Math.random() < 0.38) spawnBossPack();
+      else spawnStar({ mode });
+      return;
+    }
+
+    spawnStar({ mode });
+  }
+
+  // ---------- Frenzy ----------
+  function triggerFrenzy(){
+    frenzy = FRENZY_DURATION;
+    frenzyBanner = 0.55;
+    boom(rand(W*0.35, W*0.65), rand(H*0.25, H*0.45), 1.4);
+    addPop(W*0.5, H*0.22, "🧨 별 폭죽 타임! (+스폰/+점수 3초)", "frenzy");
+  }
+
+  // ---------- Input ----------
+  function canvasToLocal(e){
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = W / rect.width;
+    const scaleY = H / rect.height;
+    return { x: (e.clientX - rect.left) * scaleX, y: (e.clientY - rect.top) * scaleY };
+  }
+
+  function clickAt(px, py){
+    if (gameOver){ reset(); return; }
+    if (!running) start();
+
+    // topmost hit
+    for (let i = stars.length - 1; i >= 0; i--){
+      const s = stars[i];
+      const dx = px - s.x, dy = py - s.y;
+      const d2 = dx*dx + dy*dy;
+      const rr = (s.r*1.05)*(s.r*1.05);
+      if (d2 <= rr){
+        stars.splice(i, 1);
+
+        const headshotR = s.r * HEADSHOT_RATIO;
+        const isHeadshot = d2 <= headshotR*headshotR;
+
+        // combo/streak
+        comboTimer = COMBO_WINDOW;
+        comboMult = clamp(comboMult + 1, 1, COMBO_CAP);
+        streak += 1;
+
+        // frenzy trigger (storm pattern makes it easier to enter frenzy)
+        const frenzyNeed = (pattern === "storm" ? 8 : STREAK_FOR_FRENZY);
+        if (streak >= frenzyNeed && frenzy <= 0){
+          triggerFrenzy();
+          streak = 0;
+        }
+
+        // black star: damage + reset
+        if (s.type === "black"){
+          damage(HP_BLACK_PENALTY + (isHeadshot ? HP_BLACK_EXTRA_ON_HEAD : 0), "BLACK", px, py);
+          comboMult = 1; comboTimer = 0; streak = 0;
+          addPop(px, py, `-${HP_BLACK_PENALTY}HP ☠`, "bad");
+          boom(px, py, 0.65);
+          updateHud();
+          return;
+        }
+
+        // score points
+        let pts = 0;
+        if (s.type === "gold"){
+          pts = (GOLD_SCORE_BONUS + 2*comboMult) * comboMult;
+          heal(GOLD_HP_HEAL, "GOLD", px, py);
+        } else {
+          pts = 3 * comboMult;
+        }
+
+        // headshot bonus
+        if (isHeadshot){
+          pts += (HEADSHOT_BONUS_BASE + HEADSHOT_BONUS_PER_COMBO*comboMult) * (frenzy>0 ? 1.15 : 1.0);
+        }
+
+        // frenzy multiplier
+        if (frenzy > 0) pts *= FRENZY_POINT_MULT;
+
+        score += pts;
+
+        // juice
+        if (frenzy > 0) boom(px, py, 0.95 + (isHeadshot ? 0.35 : 0));
+        else if (isHeadshot) boom(px, py, 0.55);
+
+        if (s.type === "gold"){
+          addPop(px, py, `+${fmt(pts)} ${isHeadshot ? "🎯HEAD" : ""}  +HP`, "gold");
+        } else {
+          addPop(px, py, `+${fmt(pts)} ${isHeadshot ? "🎯HEAD" : ""}`, isHeadshot ? "head" : "good");
+        }
+
+        tryLevelUp();
+        updateHud();
+        return;
+      }
+    }
+
+    // MISS => HP damage
+    damage(HP_MISS_PENALTY, "MISS", px, py);
+    comboMult = 1; comboTimer = 0; streak = 0;
+    updateHud();
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    const p = canvasToLocal(e);
+    clickAt(p.x, p.y);
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "KeyR") reset();
+    if (e.code === "Space" && !running && !gameOver) start();
+  });
+
+  // ---------- Game flow ----------
+  function reset(){
+    running = false;
+    gameOver = false;
+    statusEl.textContent = "READY";
+
+    timeLeft = STAGE_TIME;
+    elapsed = 0;
+    hp = HP_MAX;
+    score = 0;
+
+    comboMult = 1; comboTimer = 0; streak = 0;
+
+    t = 0;
+    spawnEvery = START_SPAWN;
+    starLife = BASE_STAR_LIFE;
+    spawnTimer = 0;
+
+    frenzy = 0; frenzyBanner = 0;
+    level = 1;
+    pattern = patternForLevel(level);
+    nextLevelScoreTarget = 250;
+    levelUpFx = 0;
+
+    wavePhase = 0;
+    stormPulse = 0;
+
+    stars = [];
+    popText = [];
+    fireworks = [];
+
+    updateHud();
+    renderRankLine();
+  }
+
+  function start(){
+    if (running) return;
+    running = true;
+    statusEl.textContent = "GO!";
+  }
+
+  function end(reason){
+    if (gameOver) return;
+    running = false;
+    gameOver = true;
+    statusEl.textContent = `GAME OVER`;
+
+    const finalScore = fmt(score);
+    saveScore(finalScore);
+    renderRankLine();
+    addPop(W*0.5, H*0.46, `끝! (${reason})`, "over");
+    updateHud();
+  }
+
+  // ---------- Update ----------
+  function update(dt){
+    // background drift
+    for (const d of dust){
+      d.x += d.vx * dt;
+      if (d.x < -40) d.x = W + 40;
+    }
+
+    // fireworks
+    for (let i = fireworks.length - 1; i >= 0; i--){
+      const p = fireworks[i];
+      p.t += dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 520 * dt;
+      const a = 1 - clamp(p.t / p.life, 0, 1);
+      if (a <= 0) fireworks.splice(i, 1);
+    }
+
+    // floating texts
+    for (let i = popText.length - 1; i >= 0; i--){
+      const p = popText[i];
+      p.t += dt;
+      p.y += p.vy * dt;
+      p.a = 1 - clamp(p.t / 0.95, 0, 1);
+      if (p.a <= 0) popText.splice(i, 1);
+    }
+
+    if (!running || gameOver) return;
+
+    t += dt;
+    elapsed += dt;
+
+    // time pressure (soft)
+    timeLeft -= dt;
+    if (timeLeft < 0) timeLeft = 0;
+
+    // overtime drains HP
+    if (timeLeft <= 0){
+      damage(OVERTIME_DPS * dt, "OVERTIME", W*0.5, 80);
+      if (gameOver) return;
+    }
+
+    // mild time scaling + level scaling
+    const P = levelParams(level);
+    const mildTime = clamp(t / 160, 0, 1);
+    const timeSpawn = START_SPAWN - mildTime*0.10;
+    const timeLife  = BASE_STAR_LIFE - mildTime*0.12;
+
+    spawnEvery = clamp(timeSpawn * P.spawnMul, MIN_SPAWN, START_SPAWN);
+    starLife   = clamp(timeLife  * P.lifeMul,  MIN_STAR_LIFE, BASE_STAR_LIFE);
+
+    // combo decay
+    comboTimer -= dt;
+    if (comboTimer <= 0){
+      comboTimer = 0;
+      comboMult = 1;
+      streak = 0;
+    }
+
+    // frenzy tick
+    if (frenzy > 0){
+      frenzy -= dt;
+      if (frenzy < 0) frenzy = 0;
+      if (Math.random() < 0.08) boom(rand(W*0.15, W*0.85), rand(H*0.15, H*0.55), 0.55);
+    }
+    frenzyBanner = Math.max(0, frenzyBanner - dt);
+
+    // level up overlay
+    levelUpFx = Math.max(0, levelUpFx - dt);
+
+    // pattern internal timers
+    wavePhase += dt;
+    stormPulse += dt;
+
+    // spawn
+    spawnTimer += dt;
+    let effectiveSpawn = spawnEvery;
+    if (frenzy > 0) effectiveSpawn *= FRENZY_SPAWN_MULT;
+
+    // storm pattern: periodic mini-burst (without forcing frenzy)
+    if (pattern === "storm" && stormPulse >= 3.2){
+      stormPulse = 0;
+      // short burst: 4 quick spawns
+      for (let k=0;k<4;k++) spawnByPattern();
+      boom(rand(W*0.2, W*0.8), rand(H*0.18, H*0.55), 0.7);
+      addPop(W*0.5, 70, "STORM BURST!", "frenzy");
+    }
+
+    while (spawnTimer >= effectiveSpawn){
+      spawnTimer -= effectiveSpawn;
+      spawnByPattern();
+      if (frenzy > 0 && Math.random() < 0.28) spawnByPattern();
+    }
+
+    // move stars & decay
+    for (let i = stars.length - 1; i >= 0; i--){
+      const s = stars[i];
+      s.rot += s.rotV * dt;
+
+      // wobble for wave
+      if (s.wobble > 0){
+        const wob = Math.sin(s.wobPhase + wavePhase*3.0) * (s.wobble*18);
+        s.y += wob * dt;
+      }
+
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+
+      const m = 44;
+      if (s.x < m || s.x > W - m) s.vx *= -1;
+      if (s.y < 120 || s.y > H - m) s.vy *= -1;
+
+      s.life -= dt;
+      if (s.life <= 0){
+        stars.splice(i, 1);
+        // expire hurts HP a little -> "놓치면 아파"
+        damage(HP_EXPIRE_PENALTY, "EXPIRE", s.x, s.y);
+
+        // keep tension on streak
+        if (comboMult > 1){
+          comboMult = Math.max(1, comboMult - 1);
+          comboTimer = COMBO_WINDOW * 0.6;
+        }
+        if (streak > 0) streak = Math.max(0, streak - 2);
+
+        if (gameOver) return;
+      }
+    }
+
+    tryLevelUp();
+    updateHud();
+  }
+
+  // ---------- Render ----------
+  function draw(){
+    // background
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, "#ffffff");
+    g.addColorStop(0.55, "#fbfbff");
+    g.addColorStop(1, "#f1f1f8");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    // overtime tint
+    if (timeLeft <= 0){
+      ctx.save();
+      ctx.globalAlpha = 0.10 + 0.08*Math.sin(t*10);
+      ctx.fillStyle = "#1f1f2a";
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+    }
+
+    // frenzy tint
+    if (frenzy > 0){
+      ctx.save();
+      ctx.globalAlpha = 0.08 + 0.10*Math.sin(t*12);
+      ctx.fillStyle = "#d73a2f";
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+    }
+
+    // dust
+    for (const d of dust){
+      ctx.save();
+      ctx.globalAlpha = d.a;
+      ctx.fillStyle = "#8a8aa8";
+      ctx.beginPath();
+      ctx.arc(d.x, d.y, d.r, 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // fireworks
+    for (const p of fireworks){
+      const a = 1 - clamp(p.t / p.life, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = 0.55 * a;
+      ctx.fillStyle = "#d73a2f";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // HP bar (top)
+    ctx.save();
+    ctx.globalAlpha = 0.88;
+    ctx.fillStyle = "rgba(0,0,0,0.08)";
+    roundedRect(18, 14, 210, 14, 7);
+    ctx.fill();
+    ctx.globalAlpha = 0.92;
+    ctx.fillStyle = (hp <= 25 ? "rgba(215,58,47,0.90)" : "rgba(0,0,0,0.55)");
+    roundedRect(18, 14, 210*(hp/HP_MAX), 14, 7);
+    ctx.fill();
+    ctx.restore();
+
+    // stars
+    for (const s of stars){
+      const lifeRatio = clamp(s.life / s.maxLife, 0, 1);
+
+      // glow
+      ctx.save();
+      ctx.globalAlpha = 0.16 + 0.26*(1 - lifeRatio);
+      if (s.type === "gold") ctx.fillStyle = "#f6c343";
+      else if (s.type === "black") ctx.fillStyle = "#1f1f2a";
+      else ctx.fillStyle = "#d73a2f";
+      ctx.beginPath();
+      ctx.ellipse(s.x, s.y, s.r*1.35, s.r*1.10, 0, 0, Math.PI*2);
+      ctx.fill();
+      ctx.restore();
+
+      // body
+      ctx.save();
+      ctx.globalAlpha = 0.55 + 0.45*lifeRatio;
+      if (s.type === "gold") ctx.fillStyle = "#f6c343";
+      else if (s.type === "black") ctx.fillStyle = "#2a2a38";
+      else ctx.fillStyle = "#d73a2f";
+
+      starPath(s.x, s.y, 5, s.r, s.r*0.48, s.rot);
+      ctx.fill();
+
+      ctx.globalAlpha *= 0.55;
+      ctx.strokeStyle = "rgba(0,0,0,0.35)";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.restore();
+
+      // headshot ring
+      ctx.save();
+      ctx.globalAlpha = 0.14;
+      ctx.strokeStyle = "rgba(0,0,0,0.55)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.r*HEADSHOT_RATIO, 0, Math.PI*2);
+      ctx.stroke();
+      ctx.restore();
+
+      // hint
+      if (s.type !== "normal"){
+        ctx.save();
+        ctx.globalAlpha = 0.85;
+        ctx.fillStyle = (s.type === "gold") ? "rgba(0,0,0,0.55)" : "rgba(255,255,255,0.75)";
+        ctx.font = "900 14px system-ui, -apple-system, Segoe UI, Roboto, 'Noto Sans KR', sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(s.type === "gold" ? "+HP" : "!", s.x, s.y+1);
+        ctx.restore();
+      }
+
+      // life ring
+      ctx.save();
+      ctx.globalAlpha = 0.24;
+      ctx.strokeStyle = "rgba(0,0,0,0.40)";
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.r*1.15, -Math.PI/2, -Math.PI/2 + (Math.PI*2*lifeRatio));
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // floating texts
+    for (const p of popText){
+      ctx.save();
+      ctx.globalAlpha = p.a;
+      ctx.font = "900 16px system-ui, -apple-system, Segoe UI, Roboto, 'Noto Sans KR', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      if (p.kind === "gold") ctx.fillStyle = "#b07a00";
+      else if (p.kind === "bad") ctx.fillStyle = "#1b1b22";
+      else if (p.kind === "heal") ctx.fillStyle = "#165a32";
+      else if (p.kind === "head") ctx.fillStyle = "#8b1c16";
+      else if (p.kind === "frenzy") ctx.fillStyle = "#8b1c16";
+      else if (p.kind === "level") ctx.fillStyle = "#8b1c16";
+      else if (p.kind === "over") ctx.fillStyle = "rgba(0,0,0,0.70)";
+      else ctx.fillStyle = "#1f1f24";
+      ctx.fillText(p.text, p.x, p.y);
+      ctx.restore();
+    }
+
+    // banners
+    if (frenzy > 0 || frenzyBanner > 0){
+      ctx.save();
+      ctx.globalAlpha = 0.18 + 0.12*Math.sin(t*14);
+      ctx.fillStyle = "#d73a2f";
+      ctx.fillRect(0, 0, W, 54);
+      ctx.restore();
+
+      ctx.save();
+      ctx.globalAlpha = 0.92;
+      ctx.fillStyle = "#fff";
+      ctx.font = "900 18px system-ui, -apple-system, Segoe UI, Roboto, 'Noto Sans KR', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`🧨 폭죽 타임! ${frenzy.toFixed(1)}s (점수×${FRENZY_POINT_MULT.toFixed(1)} / 스폰↑)`, W/2, 27);
+      ctx.restore();
+    }
+
+    // Level up overlay
+    if (levelUpFx > 0){
+      ctx.save();
+      ctx.globalAlpha = 0.10 + 0.10*Math.sin(t*18);
+      ctx.fillStyle = "#d73a2f";
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+
+      ctx.save();
+      ctx.globalAlpha = 0.95;
+      ctx.fillStyle = "rgba(255,255,255,0.86)";
+      roundedRect(W*0.29, H*0.10, W*0.42, 56, 16);
+      ctx.fill();
+
+      ctx.fillStyle = "rgba(0,0,0,0.88)";
+      ctx.font = "900 20px system-ui, -apple-system, Segoe UI, Roboto, 'Noto Sans KR', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(`LEVEL UP!  Lv.${level}  (${pattern})`, W/2, H*0.10 + 28);
+      ctx.restore();
+    }
+
+    // start overlay
+    if (!running && !gameOver){
+      ctx.save();
+      ctx.globalAlpha = 0.92;
+      ctx.fillStyle = "rgba(255,255,255,0.86)";
+      roundedRect(W*0.18, H*0.36, W*0.64, H*0.30, 18);
+      ctx.fill();
+
+      ctx.fillStyle = "rgba(0,0,0,0.84)";
+      ctx.font = "900 28px system-ui, -apple-system, Segoe UI, Roboto, 'Noto Sans KR', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("HP가 0 되면 끝!", W*0.50, H*0.46);
+
+      ctx.font = "700 14px system-ui, -apple-system, Segoe UI, Roboto, 'Noto Sans KR', sans-serif";
+      ctx.fillStyle = "rgba(0,0,0,0.65)";
+      ctx.fillText("미스/블랙/놓친 별(사라짐) = HP 감소 · 골드 = HP 회복 · 레벨20/8패턴 루프", W*0.50, H*0.52);
+
+      ctx.font = "800 14px system-ui, -apple-system, Segoe UI, Roboto, 'Noto Sans KR', sans-serif";
+      ctx.fillStyle = "rgba(0,0,0,0.72)";
+      ctx.fillText("터치/클릭으로 시작", W*0.50, H*0.58);
+      ctx.restore();
+    }
+
+    // game over overlay
+    if (gameOver){
+      ctx.save();
+      ctx.globalAlpha = 0.95;
+      ctx.fillStyle = "rgba(255,255,255,0.88)";
+      roundedRect(W*0.20, H*0.34, W*0.60, H*0.32, 18);
+      ctx.fill();
+
+      ctx.fillStyle = "rgba(0,0,0,0.86)";
+      ctx.font = "900 34px system-ui, -apple-system, Segoe UI, Roboto, 'Noto Sans KR', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("GAME OVER", W*0.50, H*0.44);
+
+      ctx.font = "900 20px system-ui, -apple-system, Segoe UI, Roboto, 'Noto Sans KR', sans-serif";
+      ctx.fillText(`SCORE ${fmt(score)}  ·  BEST ${best}  ·  Lv.${level}/${MAX_LEVEL}`, W*0.50, H*0.51);
+
+      ctx.font = "700 14px system-ui, -apple-system, Segoe UI, Roboto, 'Noto Sans KR', sans-serif";
+      ctx.fillStyle = "rgba(0,0,0,0.65)";
+      ctx.fillText("터치/클릭 또는 R로 재시작", W*0.50, H*0.58);
+      ctx.restore();
+    }
+
+    // footer
+    ctx.save();
+    ctx.globalAlpha = 0.28;
+    ctx.fillStyle = "#000";
+    ctx.font = "600 12px system-ui, -apple-system, Segoe UI, Roboto, 'Noto Sans KR', sans-serif";
+    ctx.textAlign = "left";
+    ctx.fillText("Star Clicker PRO · HP death · Level 20 · 8-pattern loop", 14, H - 14);
+    ctx.restore();
+  }
+
+  function loop(ts){
+    if (!loop.prev) loop.prev = ts;
+    const dt = Math.min(0.033, (ts - loop.prev)/1000);
+    loop.prev = ts;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // ---------- Boot ----------
+  loadScores();
+  renderRankLine();
+  reset();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
